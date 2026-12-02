@@ -8,9 +8,13 @@ import torch
 from evo.core import metrics, trajectory
 from evo.core.metrics import PoseRelation, Unit
 from evo.core.trajectory import PosePath3D, PoseTrajectory3D
+from evo.tools.settings import SETTINGS
+
+# ATE figures are saved to disk; the interactive SLAM viewer uses Open3D.
+# evo selects Matplotlib's backend on import, overriding MPLBACKEND.
+SETTINGS.plot_backend = "Agg"
 from evo.tools import plot
 from evo.tools.plot import PlotMode
-from evo.tools.settings import SETTINGS
 from matplotlib import pyplot as plt
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
@@ -60,7 +64,8 @@ def evaluate_evo(poses_gt, poses_est, plot_dir, label, monocular=False):
         max_map=ape_stats["max"],
     )
     ax.legend()
-    plt.savefig(os.path.join(plot_dir, "evo_2dplot_{}.png".format(str(label))), dpi=90)
+    fig.savefig(os.path.join(plot_dir, "evo_2dplot_{}.png".format(str(label))), dpi=90)
+    plt.close(fig)
 
     return ape_stat
 
