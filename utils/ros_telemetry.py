@@ -13,7 +13,6 @@ from evo.core.trajectory import PosePath3D
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from geometry_msgs.msg import Point
-from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import Float64
 
 
@@ -65,9 +64,14 @@ class RosTelemetry:
         self.rgb_pub = node.create_publisher(Image, "/monoGS/rgb", 1)
         self.depth_pub = node.create_publisher(Image, "/monoGS/depth", 1)
         if self.has_ground_truth:
-            self.comparison_pub = node.create_publisher(
-                MarkerArray, "/monoGS/trajectory_comparison", scalar_qos,
-            )
+            # ATE updates publish batches of positions; retain the batch while
+            # the ROS subscriber drains it rather than only the last point.
+            self.comparison_publishers = {
+                name: node.create_publisher(Point, f"/monoGS/trajectory_xy/{name}", 10000)
+                for name in ("estimated", "ground_truth")
+            }
+            self.comparison_alignment = None
+            self.last_comparison_frame = -1
 
     def metric(self, name, value):
         if self.enabled and np.isfinite(value):
@@ -161,35 +165,25 @@ class RosTelemetry:
         self.last_ate_frame = keyframe_ids[-1]
 
     def publish_trajectory_comparison(self, cameras, rotation, translation, scale):
-        """Overlay all processed camera positions using the current ATE alignment."""
-        estimated, ground_truth = [], []
+        """Append new positions to native XY curves in a stable reference frame."""
+        if self.comparison_alignment is None:
+            self.comparison_alignment = (rotation.copy(), translation.copy(), scale)
+        # Previously published XY samples cannot be replaced by a new alignment.
+        # Freeze the first valid transform; ATE itself still refits each time.
+        rotation, translation, scale = self.comparison_alignment
         for idx in sorted(cameras):
+            if idx <= self.last_comparison_frame:
+                continue
             camera = cameras[idx]
             # Camera stores world-to-camera extrinsics; camera center is -R^T t.
             r_est = camera.R.detach().cpu().numpy()
             t_est = camera.T.detach().cpu().numpy()
             r_gt = camera.R_gt.detach().cpu().numpy()
             t_gt = camera.T_gt.detach().cpu().numpy()
-            estimated.append(scale * (rotation @ (-r_est.T @ t_est)) + translation)
-            ground_truth.append(-r_gt.T @ t_gt)
-        stamp = self.node.get_clock().now().to_msg()
-        message = MarkerArray()
-        for marker_id, (label, points, color) in enumerate((
-            ("Estimated (ATE aligned)", estimated, (0.12, 0.47, 0.90)),
-            ("Ground truth", ground_truth, (0.17, 0.80, 0.25)),
-        )):
-            marker = Marker()
-            marker.header.stamp = stamp
-            # This is a separate comparison frame, not the unaligned SLAM map.
-            marker.header.frame_id = "ground_truth"
-            marker.ns = label
-            marker.id = marker_id
-            marker.type = Marker.LINE_STRIP
-            marker.action = Marker.ADD
-            marker.pose.orientation.w = 1.0
-            marker.scale.x = 0.01
-            marker.color.r, marker.color.g, marker.color.b = color
-            marker.color.a = 1.0
-            marker.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in points]
-            message.markers.append(marker)
-        self.comparison_pub.publish(message)
+            estimated = scale * (rotation @ (-r_est.T @ t_est)) + translation
+            ground_truth = -r_gt.T @ t_gt
+            for name, position in (("estimated", estimated), ("ground_truth", ground_truth)):
+                self.comparison_publishers[name].publish(Point(
+                    x=float(position[0]), y=float(position[1]), z=float(position[2]),
+                ))
+            self.last_comparison_frame = idx
