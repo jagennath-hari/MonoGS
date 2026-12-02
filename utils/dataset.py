@@ -151,7 +151,7 @@ class TUMParser:
             intrensics = torch.from_numpy(np.array([[535.4, 0.0, 539.2], [0.0, 320.1, 247.6], [0.0, 0.0, 1.0]]).astype(np.float32))
             predictions = self.depth_model.infer(rgb)#, intrensics)
             depth = predictions["depth"]
-            intrinsics = predictions["K"].squeeze().cpu().numpy()  # Convert to 2D numpy array on the CPU
+            intrinsics = predictions["intrinsics"].squeeze().cpu().numpy()  # Convert to 2D numpy array on the CPU
             self.intrinsics_list.append(intrinsics)
             depth = depth.squeeze().cpu().numpy()
             depth[np.isnan(depth)] = 0
@@ -717,7 +717,7 @@ class ROSDataset(BaseDataset):
     def estimateIntrensics(self, bgr):
         rgb_image = torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
         predictions = self.depth_model.infer(rgb_image)
-        self.K = predictions["K"].squeeze().cpu().numpy()
+        self.K = predictions["intrinsics"].squeeze().cpu().numpy()
         self.fx = self.K[0, 0]
         self.fy = self.K[1, 1]
         self.cx = self.K[0, 2]
