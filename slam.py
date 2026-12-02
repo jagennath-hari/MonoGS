@@ -52,7 +52,7 @@ class SLAM:
         self.monocular = self.config["Dataset"]["sensor_type"] == "monocular"
         self.use_spherical_harmonics = self.config["Training"]["spherical_harmonics"]
         self.use_gui = self.config["Results"]["use_gui"]
-        if self.live_mode:
+        if self.live_mode and not self.config.get("gui_override", False):
             self.use_gui = True
         self.eval_rendering = self.config["Results"]["eval_rendering"]
 
@@ -210,6 +210,10 @@ if __name__ == "__main__":
     parser = ArgumentParser(description="Training script parameters")
     parser.add_argument("--config", type=str)
     parser.add_argument("--eval", action="store_true")
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("--headless", action="store_true")
+    display.add_argument("--gui", action="store_true")
+    parser.add_argument("--output", help="Override Results.save_dir")
 
     args = parser.parse_args(sys.argv[1:])
 
@@ -232,6 +236,13 @@ if __name__ == "__main__":
         config["Results"]["eval_rendering"] = True
         Log("\tuse_wandb=True")
         config["Results"]["use_wandb"] = True
+
+    # Explicit display flags take precedence over live-mode and eval defaults.
+    if args.headless or args.gui:
+        config["gui_override"] = True
+        config["Results"]["use_gui"] = args.gui
+    if args.output:
+        config["Results"]["save_dir"] = args.output
 
     if config["Results"]["save_results"]:
         mkdir_p(config["Results"]["save_dir"])
