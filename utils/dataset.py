@@ -1,7 +1,6 @@
 import csv
 import glob
 import os
-import shutil
 
 import cv2
 import numpy as np
@@ -9,6 +8,7 @@ import torch
 import random
 import trimesh
 from PIL import Image
+from tqdm import tqdm
 
 from gaussian_splatting.utils.graphics_utils import focal2fov
 
@@ -67,113 +67,69 @@ class ReplicaParser:
 
 
 class TUMParser:
+    """Index TUM frames and poses without running depth inference."""
+
     def __init__(self, input_folder):
-        self.depth_model = load_depth_model()
-        self.depth_model.to("cuda:0")
         self.input_folder = input_folder
-        self.intrinsics_list = []
-        self.intrensics = None
-        self.load_poses(self.input_folder, frame_rate=32)
+        self.load_poses(input_folder, frame_rate=32)
         self.n_img = len(self.color_paths)
 
     def parse_list(self, filepath, skiprows=0):
-        data = np.loadtxt(filepath, delimiter=" ", dtype=np.unicode_, skiprows=skiprows)
-        return data
+        return np.loadtxt(filepath, dtype=str, skiprows=skiprows, ndmin=2)
 
     def associate_frames(self, tstamp_image, tstamp_depth, tstamp_pose, max_dt=0.08):
         associations = []
-        for i, t in enumerate(tstamp_image):
-            if tstamp_pose is None:
-                j = np.argmin(np.abs(tstamp_depth - t))
-                if np.abs(tstamp_depth[j] - t) < max_dt:
-                    associations.append((i, j))
-
-            else:
-                j = np.argmin(np.abs(tstamp_depth - t))
-                k = np.argmin(np.abs(tstamp_pose - t))
-
-                if (np.abs(tstamp_depth[j] - t) < max_dt) and (
-                    np.abs(tstamp_pose[k] - t) < max_dt
-                ):
-                    associations.append((i, j, k))
-
+        for i, timestamp in enumerate(tstamp_image):
+            j = np.argmin(np.abs(tstamp_depth - timestamp))
+            k = np.argmin(np.abs(tstamp_pose - timestamp))
+            if (abs(tstamp_depth[j] - timestamp) < max_dt
+                    and abs(tstamp_pose[k] - timestamp) < max_dt):
+                associations.append((i, j, k))
         return associations
-    
-    def create_or_clean_directory(self, dir_path):
-        # Check if the directory already exists
-        if os.path.exists(dir_path):
-            # If it exists, remove all files inside the directory
-            for filename in os.listdir(dir_path):
-                file_path = os.path.join(dir_path, filename)
-                try:
-                    if os.path.isfile(file_path) or os.path.islink(file_path):
-                        os.unlink(file_path)
-                    elif os.path.isdir(file_path):
-                        shutil.rmtree(file_path)
-                except Exception as e:
-                    print(f'Failed to delete {file_path}. Reason: {e}')
-        else:
-            # If it does not exist, create the directory
-            os.mkdir(dir_path)
 
     def load_poses(self, datapath, frame_rate=-1):
-        if os.path.isfile(os.path.join(datapath, "groundtruth.txt")):
-            pose_list = os.path.join(datapath, "groundtruth.txt")
-        elif os.path.isfile(os.path.join(datapath, "pose.txt")):
+        pose_list = os.path.join(datapath, "groundtruth.txt")
+        if not os.path.isfile(pose_list):
             pose_list = os.path.join(datapath, "pose.txt")
-
-        image_list = os.path.join(datapath, "rgb.txt")
-        depth_list = os.path.join(datapath, "depth.txt")
-
-        image_data = self.parse_list(image_list)
-        depth_data = self.parse_list(depth_list)
-        pose_data = self.parse_list(pose_list, skiprows=1)
-        pose_vecs = pose_data[:, 0:].astype(np.float64)
-
+        image_data = self.parse_list(os.path.join(datapath, "rgb.txt"))
+        depth_data = self.parse_list(os.path.join(datapath, "depth.txt"))
+        pose_data = self.parse_list(pose_list)
+        pose_vecs = pose_data.astype(np.float64)
         tstamp_image = image_data[:, 0].astype(np.float64)
-        tstamp_depth = depth_data[:, 0].astype(np.float64)
-        tstamp_pose = pose_data[:, 0].astype(np.float64)
-        associations = self.associate_frames(tstamp_image, tstamp_depth, tstamp_pose)
+        associations = self.associate_frames(
+            tstamp_image,
+            depth_data[:, 0].astype(np.float64),
+            pose_data[:, 0].astype(np.float64),
+        )
+        if not associations:
+            raise ValueError(f"No synchronized RGB/depth/pose timestamps in {datapath}")
 
-        indicies = [0]
+        indices = [0]
         for i in range(1, len(associations)):
-            t0 = tstamp_image[associations[indicies[-1]][0]]
+            t0 = tstamp_image[associations[indices[-1]][0]]
             t1 = tstamp_image[associations[i][0]]
-            if t1 - t0 > 1.0 / frame_rate:
-                indicies += [i]
+            if frame_rate <= 0 or t1 - t0 > 1.0 / frame_rate:
+                indices.append(i)
 
         self.color_paths, self.poses, self.depth_paths, self.frames = [], [], [], []
-        self.create_or_clean_directory(os.path.join(datapath, "neural_depth"))
-        for ix in indicies:
-            (i, j, k) = associations[ix]
-            self.color_paths += [os.path.join(datapath, image_data[i, 1])]
-            rgb = torch.from_numpy(np.array(Image.open(os.path.join(datapath, image_data[i, 1])))).permute(2, 0, 1)
-            intrensics = torch.from_numpy(np.array([[535.4, 0.0, 539.2], [0.0, 320.1, 247.6], [0.0, 0.0, 1.0]]).astype(np.float32))
-            predictions = self.depth_model.infer(rgb)#, intrensics)
-            depth = predictions["depth"]
-            intrinsics = predictions["intrinsics"].squeeze().cpu().numpy()  # Convert to 2D numpy array on the CPU
-            self.intrinsics_list.append(intrinsics)
-            depth = depth.squeeze().cpu().numpy()
-            depth[np.isnan(depth)] = 0
-            depth_pixels = (depth * 5000).astype(np.uint16)
-            cv2.imwrite(os.path.join(datapath, "neural_depth", "depth_data_{}.png".format(ix)), depth_pixels)
-            self.depth_paths += [os.path.join(datapath, "neural_depth", "depth_data_{}.png".format(ix))]
-
+        for frame_idx, association_idx in enumerate(indices):
+            i, _, k = associations[association_idx]
+            color_path = os.path.join(datapath, image_data[i, 1])
+            # Float32 metric depths are produced on demand by TUMDataset.
+            depth_path = os.path.join(datapath, "neural_depth", f"depth_data_{frame_idx}.npy")
             quat = pose_vecs[k][4:]
             trans = pose_vecs[k][1:4]
-            T = trimesh.transformations.quaternion_matrix(np.roll(quat, 1))
-            T[:3, 3] = trans
-            self.poses += [np.linalg.inv(T)]
-
-            frame = {
-                "file_path": str(os.path.join(datapath, image_data[i, 1])),
-                "depth_path":  os.path.join(datapath, "neural_depth", "depth_data_{}.png".format(ix)), #"/home/hari/monoGS_ros_wrapper/UniDepth/dataset/depth_data_{}.png".format(ix),#str(os.path.join(datapath, depth_data[j, 1])),
-                "transform_matrix": (np.linalg.inv(T)).tolist(),
-            }
-            self.frames.append(frame)
-        self.depth_model.cpu()
-        del self.depth_model
-        self.intrensics = np.mean(self.intrinsics_list, axis=0)
+            transform = trimesh.transformations.quaternion_matrix(np.roll(quat, 1))
+            transform[:3, 3] = trans
+            pose = np.linalg.inv(transform)
+            self.color_paths.append(color_path)
+            self.depth_paths.append(depth_path)
+            self.poses.append(pose)
+            self.frames.append({
+                "file_path": color_path,
+                "depth_path": depth_path,
+                "transform_matrix": pose.tolist(),
+            })
 
 
 class EuRoCParser:
@@ -456,15 +412,82 @@ class TUMDataset(MonocularDataset):
         self.color_paths = parser.color_paths
         self.depth_paths = parser.depth_paths
         self.poses = parser.poses
-        self.fx = parser.intrensics[0, 0]
-        self.fy = parser.intrensics[1, 1]
-        self.cx = parser.intrensics[0, 2]
-        self.cy = parser.intrensics[1, 2]
+        calibration_frames = config["Dataset"].get("intrinsics_calibration_frames", 5)
+        if (isinstance(calibration_frames, bool)
+                or not isinstance(calibration_frames, int) or calibration_frames < 1):
+            raise ValueError("Dataset.intrinsics_calibration_frames must be a positive integer")
+        calibration_frames = min(calibration_frames, self.num_imgs)
+        self.depth_model = load_depth_model().to(self.device)
+        intrinsics = []
+        print(
+            f"Calibrating intrinsics from {calibration_frames} TUM frames; "
+            f"all {self.num_imgs} frames will be processed on demand during SLAM.",
+            flush=True,
+        )
+        for idx in tqdm(range(calibration_frames), desc="UniDepth intrinsics calibration", unit="frame"):
+            image = self._read_rgb(idx)
+            rgb = torch.from_numpy(image).permute(2, 0, 1)
+            predictions = self.depth_model.infer(rgb)
+            intrinsics.append(predictions["intrinsics"].squeeze().cpu().numpy())
+            del predictions
+        self.height, self.width = image.shape[:2]
+        self.K = np.mean(intrinsics, axis=0).astype(np.float32)
+        if not np.isfinite(self.K).all() or self.K[0, 0] <= 0 or self.K[1, 1] <= 0:
+            raise ValueError("UniDepth returned invalid camera intrinsics during TUM calibration")
+        self.fx, self.fy = self.K[0, 0], self.K[1, 1]
+        self.cx, self.cy = self.K[0, 2], self.K[1, 2]
         self.fovx = focal2fov(self.fx, self.width)
         self.fovy = focal2fov(self.fy, self.height)
-        self.K = np.array(
-            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]]
+        self._inference_intrinsics = torch.from_numpy(self.K).unsqueeze(0)
+        # Only reuse depths generated during this run, so stale files from a
+        # different model or calibration cannot be silently consumed.
+        self._depth_ready = set()
+        self._depth_progress = None
+        if self.has_depth:
+            os.makedirs(os.path.join(dataset_path, "neural_depth"), exist_ok=True)
+        else:
+            self.depth_model = None
+            torch.cuda.empty_cache()
+        print("Intrinsics calibrated. Starting SLAM with on-demand depth estimation.", flush=True)
+
+    def _read_rgb(self, idx):
+        with Image.open(self.color_paths[idx]) as source:
+            image = np.array(source.convert("RGB"))
+        if self.disorted:
+            image = cv2.remap(image, self.map1x, self.map1y, cv2.INTER_LINEAR)
+        return image
+
+    def __getitem__(self, idx):
+        image = self._read_rgb(idx)
+        depth = None
+        if self.has_depth:
+            if idx in self._depth_ready:
+                depth = np.load(self.depth_paths[idx], allow_pickle=False)
+            else:
+                if self._depth_progress is None:
+                    self._depth_progress = tqdm(total=self.num_imgs, desc="UniDepth streaming depth", unit="frame")
+                rgb = torch.from_numpy(image).permute(2, 0, 1)
+                # Use the same fixed estimated intrinsics as MonoGS tracking.
+                predictions = self.depth_model.infer(rgb, self._inference_intrinsics)
+                depth = predictions["depth"].squeeze().cpu().numpy().astype(np.float32)
+                depth = np.nan_to_num(depth, nan=0.0, posinf=0.0, neginf=0.0)
+                depth[depth < 0] = 0
+                del predictions
+                np.save(self.depth_paths[idx], depth, allow_pickle=False)
+                self._depth_ready.add(idx)
+                self._depth_progress.update(1)
+                if len(self._depth_ready) == self.num_imgs:
+                    self._depth_progress.close()
+                    self.depth_model = None
+                    torch.cuda.empty_cache()
+        image = (
+            torch.from_numpy(image / 255.0)
+            .clamp(0.0, 1.0)
+            .permute(2, 0, 1)
+            .to(device=self.device, dtype=self.dtype)
         )
+        pose = torch.from_numpy(self.poses[idx]).to(device=self.device)
+        return image, depth, pose
 
 
 class ReplicaDataset(MonocularDataset):
