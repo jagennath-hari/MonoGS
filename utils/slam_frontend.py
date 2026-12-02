@@ -19,6 +19,7 @@ from utils.eval_utils import eval_ate, save_gaussians
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import clone_obj
 from utils.pose_utils import update_pose
+from utils.ros_telemetry import RosTelemetry
 from utils.slam_utils import get_loss_tracking, get_median_depth
 
 
@@ -26,6 +27,7 @@ class FrontEnd(mp.Process):
     def __init__(self, config, cloud_pub, traj_pub, node):
         super().__init__()
         self.node = node
+        self.telemetry = RosTelemetry(node, config)
         self.cloud_pub = cloud_pub
         self.traj_pub = traj_pub
         self.config = config
@@ -203,6 +205,7 @@ class FrontEnd(mp.Process):
                 break
 
         self.median_depth = get_median_depth(depth, opacity)
+        self.last_tracking_loss = float(loss_tracking.detach().item())
         return render_pkg
 
     def is_keyframe(
@@ -317,6 +320,8 @@ class FrontEnd(mp.Process):
 
         for kf_id, kf_R, kf_T in keyframes:
             self.cameras[kf_id].update_RT(kf_R.clone(), kf_T.clone())
+        self.telemetry.publish_map(self.gaussians, len(self.kf_indices))
+        self.telemetry.publish_ate(self.cameras, self.kf_indices, self.monocular)
 
     def cleanup(self, cur_frame_idx):
         self.cameras[cur_frame_idx].clean()
@@ -374,6 +379,7 @@ class FrontEnd(mp.Process):
     def generate_trajectory_message(self, cameras, is_ROS = False):
         trajectory_msg = Path()
         trajectory_msg.header.frame_id = 'map'  # Change to your desired frame ID
+        trajectory_msg.header.stamp = self.node.get_clock().now().to_msg()
 
         for camera_id, camera in cameras.items():
             pose_msg = PoseStamped()
@@ -456,6 +462,7 @@ class FrontEnd(mp.Process):
             if self.frontend_queue.empty():
                 tic.record()
                 if cur_frame_idx >= len(self.dataset):
+                    self.telemetry.publish_ate(self.cameras, self.kf_indices, self.monocular, final=True)
                     if self.save_results:
                         eval_ate(
                             self.cameras,
@@ -482,9 +489,12 @@ class FrontEnd(mp.Process):
                     time.sleep(0.01)
                     continue
 
+                frame_started = time.perf_counter()
                 viewpoint = Camera.init_from_dataset(
                     self.dataset, cur_frame_idx, projection_matrix
                 )
+                data_ms = (time.perf_counter() - frame_started) * 1000
+                self.telemetry.publish_images(viewpoint, cur_frame_idx)
                 viewpoint.compute_grad_mask(self.config)
 
                 self.cameras[cur_frame_idx] = viewpoint
@@ -492,6 +502,7 @@ class FrontEnd(mp.Process):
                 if self.reset:
                     self.initialize(cur_frame_idx, viewpoint)
                     self.current_window.append(cur_frame_idx)
+                    self.telemetry.publish_step(cur_frame_idx, frame_started, data_ms, 0.0)
                     cur_frame_idx += 1
                     continue
 
@@ -500,7 +511,13 @@ class FrontEnd(mp.Process):
                 )
 
                 # Tracking
+                tracking_started = time.perf_counter()
                 render_pkg = self.tracking(cur_frame_idx, viewpoint)
+                torch.cuda.synchronize()
+                tracking_ms = (time.perf_counter() - tracking_started) * 1000
+                self.telemetry.publish_step(
+                    cur_frame_idx, frame_started, data_ms, tracking_ms, self.last_tracking_loss,
+                )
 
                 current_window_dict = {}
                 current_window_dict[self.current_window[0]] = self.current_window[1:]

@@ -1,0 +1,127 @@
+"""ROS images and scalar telemetry for external viewers such as PlotJuggler."""
+
+import time
+
+import numpy as np
+from evo import EvoException
+from evo.core import metrics, trajectory
+from evo.core.metrics import PoseRelation
+from evo.core.trajectory import PosePath3D
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Image
+from std_msgs.msg import Float64
+
+
+class RosTelemetry:
+    METRICS = (
+        "frame_idx", "data_ms", "tracking_ms", "frontend_ms", "fps",
+        "tracking_loss", "gaussian_count", "keyframe_count", "ate_rmse_m",
+    )
+
+    def __init__(self, node, config):
+        self.node = node
+        options = config.get("Telemetry", {})
+        self.enabled = options.get("enabled", True)
+        self.has_ground_truth = config["Dataset"]["type"] in ("tum", "replica", "euroc")
+        self.image_every = options.get("image_every_n_frames", 1)
+        self.ate_every = options.get("ate_every_n_keyframes", 5)
+        for name, value in (("image_every_n_frames", self.image_every),
+                            ("ate_every_n_keyframes", self.ate_every)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"Telemetry.{name} must be a positive integer")
+        self.last_frame_finished = None
+        self.last_ate_frame = None
+        if not self.enabled:
+            return
+        # Keep the latest sparse metric (especially ATE) available when a viewer
+        # subscribes after startup or switches to its metrics tab.
+        scalar_qos = QoSProfile(
+            depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.publishers = {
+            name: node.create_publisher(Float64, f"/monoGS/metrics/{name}", scalar_qos)
+            for name in self.METRICS
+        }
+        self.rgb_pub = node.create_publisher(Image, "/monoGS/rgb", 1)
+        self.depth_pub = node.create_publisher(Image, "/monoGS/depth", 1)
+
+    def metric(self, name, value):
+        if self.enabled and np.isfinite(value):
+            self.publishers[name].publish(Float64(data=float(value)))
+
+    def publish_images(self, viewpoint, frame_idx):
+        if not self.enabled or frame_idx % self.image_every:
+            return
+        stamp = self.node.get_clock().now().to_msg()
+        if self.rgb_pub.get_subscription_count():
+            rgb = viewpoint.original_image.detach().permute(1, 2, 0).cpu().numpy()
+            rgb = np.ascontiguousarray(np.clip(rgb * 255, 0, 255), dtype=np.uint8)
+            self._image(self.rgb_pub, rgb, "rgb8", stamp)
+        if viewpoint.depth is not None and self.depth_pub.get_subscription_count():
+            depth = np.ascontiguousarray(viewpoint.depth, dtype="<f4")
+            self._image(self.depth_pub, depth, "32FC1", stamp)
+
+    @staticmethod
+    def _image(publisher, array, encoding, stamp):
+        msg = Image()
+        msg.header.stamp = stamp
+        msg.header.frame_id = "camera"
+        msg.height, msg.width = array.shape[:2]
+        msg.encoding = encoding
+        msg.is_bigendian = False
+        msg.step = array.strides[0]
+        msg.data = array.tobytes()
+        publisher.publish(msg)
+
+    def publish_step(self, frame_idx, started, data_ms, tracking_ms, tracking_loss=None):
+        if not self.enabled:
+            return
+        now = time.perf_counter()
+        self.metric("frame_idx", frame_idx)
+        self.metric("data_ms", data_ms)
+        self.metric("tracking_ms", tracking_ms)
+        self.metric("frontend_ms", (now - started) * 1000)
+        if self.last_frame_finished is not None and now > self.last_frame_finished:
+            self.metric("fps", 1.0 / (now - self.last_frame_finished))
+        self.last_frame_finished = now
+        if tracking_loss is not None:
+            self.metric("tracking_loss", tracking_loss)
+
+    def publish_map(self, gaussians, keyframe_count):
+        if not self.enabled:
+            return
+        self.metric("keyframe_count", keyframe_count)
+        if gaussians is not None:
+            self.metric("gaussian_count", gaussians.get_xyz.shape[0])
+
+    def publish_ate(self, cameras, keyframe_ids, monocular=False, final=False):
+        if not self.enabled or not self.has_ground_truth or len(keyframe_ids) < 3:
+            return
+        if not final and (len(keyframe_ids) % self.ate_every
+                          or self.last_ate_frame == keyframe_ids[-1]):
+            return
+        try:
+            reference, estimate = [], []
+            for idx in keyframe_ids:
+                camera = cameras[idx]
+                for poses, rotation, translation in (
+                    (reference, camera.R_gt, camera.T_gt),
+                    (estimate, camera.R, camera.T),
+                ):
+                    transform = np.eye(4)
+                    transform[:3, :3] = rotation.detach().cpu().numpy()
+                    transform[:3, 3] = translation.detach().cpu().numpy()
+                    poses.append(np.linalg.inv(transform))
+            reference = PosePath3D(poses_se3=reference)
+            estimate = trajectory.align_trajectory(
+                PosePath3D(poses_se3=estimate), reference, correct_scale=monocular,
+            )
+            error = metrics.APE(PoseRelation.translation_part)
+            error.process_data((reference, estimate))
+            self.metric("ate_rmse_m", error.get_statistic(metrics.StatisticsType.rmse))
+        except (EvoException, ValueError, np.linalg.LinAlgError) as exc:
+            # A stationary/degenerate early trajectory may not be alignable yet.
+            self.node.get_logger().debug(f"ATE telemetry not available yet: {exc}")
+            return
+        self.last_ate_frame = keyframe_ids[-1]
