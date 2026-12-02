@@ -24,6 +24,11 @@ from cv_bridge import CvBridge, CvBridgeError
 import message_filters
 import threading
 
+# Keep the model config and weights matched to the pinned UniDepth source.
+# Hugging Face main switched to a different V2 decoder/config in February 2025.
+UNIDEPTH_MODEL_ID = "lpiccinelli/unidepth-v2-vitl14"
+UNIDEPTH_MODEL_REVISION = "1d0d3c52f60b5164629d279bb9a7546458e6dcc4"
+
 class ReplicaParser:
     def __init__(self, input_folder):
         self.input_folder = input_folder
@@ -55,7 +60,9 @@ class ReplicaParser:
 
 class TUMParser:
     def __init__(self, input_folder):
-        self.depth_model = UniDepthV2.from_pretrained("lpiccinelli/unidepth-v2-vitl14")
+        self.depth_model = UniDepthV2.from_pretrained(
+            UNIDEPTH_MODEL_ID, revision=UNIDEPTH_MODEL_REVISION
+        )
         self.depth_model.to("cuda:0")
         self.input_folder = input_folder
         self.intrinsics_list = []
@@ -570,7 +577,9 @@ class ROSDataset(BaseDataset):
         super().__init__(args, path, config)
         self.depth_model = None
         if self.config["ROS_topics"]["depth_topic"] == 'None' or self.config["ROS_topics"]["camera_info_topic"] == 'None':
-            self.depth_model = UniDepthV2.from_pretrained("lpiccinelli/unidepth-v2-vitl14")
+            self.depth_model = UniDepthV2.from_pretrained(
+                UNIDEPTH_MODEL_ID, revision=UNIDEPTH_MODEL_REVISION
+            )
             self.depth_model.to("cuda:0")
         self.bridge = CvBridge()
         self.image = None
