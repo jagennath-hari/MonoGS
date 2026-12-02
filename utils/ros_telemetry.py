@@ -1,6 +1,9 @@
 """ROS images and scalar telemetry for external viewers such as PlotJuggler."""
 
+import csv
 import time
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 from evo import EvoException
@@ -9,6 +12,8 @@ from evo.core.metrics import PoseRelation
 from evo.core.trajectory import PosePath3D
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
+from geometry_msgs.msg import Point
+from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import Float64
 
 
@@ -31,8 +36,22 @@ class RosTelemetry:
                 raise ValueError(f"Telemetry.{name} must be a positive integer")
         self.last_frame_finished = None
         self.last_ate_frame = None
+        self.history_file = None
+        self.history_values = {}
+        self.history_started = time.perf_counter()
         if not self.enabled:
             return
+        if options.get("history_csv", True):
+            result_dir = config["Results"].get("save_dir")
+            directory = Path(result_dir or options.get("history_dir", "results"))
+            if not result_dir:
+                directory /= "telemetry-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            directory.mkdir(parents=True, exist_ok=True)
+            self.history_file = (directory / "metrics.csv").open("w", newline="")
+            self.history_writer = csv.writer(self.history_file)
+            self.history_writer.writerow(["time", *self.METRICS])
+            self.history_file.flush()
+            node.get_logger().info(f"Full metric history: {directory / 'metrics.csv'}")
         # Keep the latest sparse metric (especially ATE) available when a viewer
         # subscribes after startup or switches to its metrics tab.
         scalar_qos = QoSProfile(
@@ -45,9 +64,22 @@ class RosTelemetry:
         }
         self.rgb_pub = node.create_publisher(Image, "/monoGS/rgb", 1)
         self.depth_pub = node.create_publisher(Image, "/monoGS/depth", 1)
+        if self.has_ground_truth:
+            self.comparison_pub = node.create_publisher(
+                MarkerArray, "/monoGS/trajectory_comparison", scalar_qos,
+            )
 
     def metric(self, name, value):
         if self.enabled and np.isfinite(value):
+            self.history_values[name] = float(value)
+            if self.history_file is not None:
+                # Each row is the latest known metric snapshot. ATE is not
+                # fabricated before the first evaluation, then held until updated.
+                self.history_writer.writerow([
+                    time.perf_counter() - self.history_started,
+                    *(self.history_values.get(key, float("nan")) for key in self.METRICS),
+                ])
+                self.history_file.flush()
             self.publishers[name].publish(Float64(data=float(value)))
 
     def publish_images(self, viewpoint, frame_idx):
@@ -114,14 +146,50 @@ class RosTelemetry:
                     transform[:3, 3] = translation.detach().cpu().numpy()
                     poses.append(np.linalg.inv(transform))
             reference = PosePath3D(poses_se3=reference)
-            estimate = trajectory.align_trajectory(
+            estimate, rotation, translation, scale = trajectory.align_trajectory(
                 PosePath3D(poses_se3=estimate), reference, correct_scale=monocular,
+                return_parameters=True,
             )
             error = metrics.APE(PoseRelation.translation_part)
             error.process_data((reference, estimate))
             self.metric("ate_rmse_m", error.get_statistic(metrics.StatisticsType.rmse))
+            self.publish_trajectory_comparison(cameras, rotation, translation, scale)
         except (EvoException, ValueError, np.linalg.LinAlgError) as exc:
             # A stationary/degenerate early trajectory may not be alignable yet.
             self.node.get_logger().debug(f"ATE telemetry not available yet: {exc}")
             return
         self.last_ate_frame = keyframe_ids[-1]
+
+    def publish_trajectory_comparison(self, cameras, rotation, translation, scale):
+        """Overlay all processed camera positions using the current ATE alignment."""
+        estimated, ground_truth = [], []
+        for idx in sorted(cameras):
+            camera = cameras[idx]
+            # Camera stores world-to-camera extrinsics; camera center is -R^T t.
+            r_est = camera.R.detach().cpu().numpy()
+            t_est = camera.T.detach().cpu().numpy()
+            r_gt = camera.R_gt.detach().cpu().numpy()
+            t_gt = camera.T_gt.detach().cpu().numpy()
+            estimated.append(scale * (rotation @ (-r_est.T @ t_est)) + translation)
+            ground_truth.append(-r_gt.T @ t_gt)
+        stamp = self.node.get_clock().now().to_msg()
+        message = MarkerArray()
+        for marker_id, (label, points, color) in enumerate((
+            ("Estimated (ATE aligned)", estimated, (0.12, 0.47, 0.90)),
+            ("Ground truth", ground_truth, (0.17, 0.80, 0.25)),
+        )):
+            marker = Marker()
+            marker.header.stamp = stamp
+            # This is a separate comparison frame, not the unaligned SLAM map.
+            marker.header.frame_id = "ground_truth"
+            marker.ns = label
+            marker.id = marker_id
+            marker.type = Marker.LINE_STRIP
+            marker.action = Marker.ADD
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = 0.01
+            marker.color.r, marker.color.g, marker.color.b = color
+            marker.color.a = 1.0
+            marker.points = [Point(x=float(p[0]), y=float(p[1]), z=float(p[2])) for p in points]
+            message.markers.append(marker)
+        self.comparison_pub.publish(message)
